@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>JOPT 受付</title>
 <meta name="robots" content="noindex,nofollow">
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<!-- QR を読む部品。同じ場所の jsQR.js（npm jsqr@1.4.0 の dist そのまま）を先に読み、無ければ CDN（会場の回線で CDN が落ちても動くように） -->
+<script src="jsQR.js" onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js';document.head.appendChild(s);"></script>
 <style>
   :root { --red:#e60012; --ink:#1a1a1a; --sub:#666; --ok:#14a44d; --ng:#d62828; --warn:#f2a900; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -76,9 +77,10 @@
     <div class="camoff" id="camoff">カメラが使えません。<br>下の「写真で読む」を押してください</div>
   </div>
   <div class="hint"><span class="live">お客さまの<b>会員証のQR</b>を枠に入れてください</span><span class="shot">ボタンを押して<br>お客さまの<b>会員証のQR</b>を撮ってください</span>
-    <small>アプリの「会員証」画面のQRです（5分ごとに変わります）</small></div>
+    <small>アプリの「会員証」画面のQRです（5分ごとに変わります）。映像が止まったら枠を押す</small></div>
   <button class="sub-btn" id="photoBtn"><span class="live">📷 写真で読む（カメラが映らないとき）</span><span class="shot">📷 QRを撮る</span></button>
   <input id="photo" type="file" accept="image/*" capture="environment" hidden>
+  <button class="sub-btn shot" id="camRetry">🎥 カメラで読むに切り替える</button>
   <div class="foot"><span id="sheetLabel"></span><button id="logout">受付をやめる</button></div>
 </section>
 
@@ -115,15 +117,21 @@ var API_URL = (function () {
 /* ---------- サーバーとのやりとり ---------- */
 function call(action, extra) {
   var req = Object.assign({ action: action, pin: S.pin, staff: S.staff }, extra || {});
-  if (MOCK) return mockCall(req);
-  if (window.google && google.script && google.script.run) {
-    return new Promise(function (res, rej) {
+  var p;
+  if (MOCK) {
+    p = mockCall(req);
+  } else if (window.google && google.script && google.script.run) {
+    p = new Promise(function (res, rej) {
       google.script.run.withSuccessHandler(res).withFailureHandler(rej).api(req);
     });
+  } else if (!API_URL) {
+    return Promise.resolve({ ok: false, code: 'no_api' });
+  } else {
+    p = fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(req) })
+      .then(function (r) { return r.json(); });
   }
-  if (!API_URL) return Promise.resolve({ ok: false, code: 'no_api' });
-  return fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(req) })
-    .then(function (r) { return r.json(); });
+  // 15秒で返事がなければ「つながりませんでした」にする（「確認中」のまま固まらないように）
+  return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timeout')); }, 15000); })]);
 }
 
 /* 動作確認用（?mock=1）。トークンが bad で始まると「読めない」、同じトークンは2回目から「引いた」 */
@@ -175,22 +183,51 @@ function show(id) {
 var detector = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
 
 function startCamera() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camOff(); return; }
+  stopCamera();
+  keepAwake();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camOff(true); return; }
+  S.starting = true;
   navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (st) {
-    S.stream = st; $('video').srcObject = st; $('video').play(); $('camoff').style.display = 'none';
+    S.starting = false; S.stream = st; S.photoMode = false; S.camBlocked = false; $('scan').classList.remove('photo');
+    var v = $('video'); v.srcObject = st; v.play().catch(function () {});
     S.timer = setInterval(tick, 250);
-  }).catch(camOff);
+  }).catch(function (err) {
+    S.starting = false;
+    // 許可されていない・カメラが無いときは写真モードのまま（自動でやり直さない＝許可の確認を何度も出さない）
+    camOff(!err || ['NotAllowedError', 'SecurityError', 'NotFoundError', 'OverconstrainedError'].indexOf(err.name) >= 0);
+  });
 }
-function camOff() { S.photoMode = true; $('scan').classList.add('photo'); }
+function camOff(blocked) { S.photoMode = true; S.camBlocked = !!blocked; $('scan').classList.add('photo'); }
 function stopCamera() {
-  clearInterval(S.timer);
+  clearInterval(S.timer); S.timer = null;
   if (S.stream) S.stream.getTracks().forEach(function (t) { t.stop(); });
   S.stream = null;
+}
+function onScanScreen() { return $('scan').classList.contains('on'); }
+/* カメラが止まっていないか2秒ごとに見る（画面が消えた・ほかのアプリに切り替えた・カメラが落ちた） */
+setInterval(function () {
+  if (!onScanScreen() || S.starting || S.camBlocked || document.hidden) return;
+  var v = $('video'), tr = S.stream && S.stream.getVideoTracks()[0];
+  var dead = !S.stream || !tr || tr.readyState === 'ended' || tr.muted || v.paused || v.readyState < 2;
+  S.deadCount = dead ? (S.deadCount || 0) + 1 : 0;
+  if (S.deadCount >= 2) { S.deadCount = 0; startCamera(); }
+}, 2000);
+/* 戻ってきたらカメラと画面の点灯をやり直す */
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && onScanScreen() && !S.camBlocked) startCamera();
+});
+/* 受付中は画面を消さない（対応している端末だけ） */
+function keepAwake() {
+  try { if (navigator.wakeLock && !document.hidden) navigator.wakeLock.request('screen').catch(function () {}); } catch (e) {}
 }
 
 function tick() {
   var v = $('video');
   if (S.busy || !v.videoWidth) return;
+  if (!detector && typeof jsQR !== 'function') return; // 読み取り部品の読み込み待ち
+  try { tickRead(v); } catch (e) {}
+}
+function tickRead(v) {
   if (detector) {
     detector.detect(v).then(function (codes) { if (codes.length) onQr(codes[0].rawValue); }).catch(function () {});
     return;
@@ -208,6 +245,7 @@ function tick() {
 /* 写真で読む */
 function onPhoto(e) {
   var f = e.target.files[0]; if (!f) return;
+  if (typeof jsQR !== 'function') { e.target.value = ''; showResult('warn', '!', 'まだ準備中です', '数秒待ってから<br>もう一度撮ってください', false, true); return; }
   var img = new Image();
   img.onload = function () {
     var c = $('canvas'), code = null;
@@ -231,6 +269,7 @@ function onQr(text, force) {
   var now = Date.now();
   if (S.busy) return;
   if (!force && text === S.lastQr && now - S.lastAt < 8000) return; // 同じQRの読み直しを防ぐ
+  if (!force && text === S.undoneQr && now < S.undoneUntil) return; // 取り消したQRは60秒読まない
   S.busy = true; S.lastQr = text; S.lastAt = now;
   showResult('busy', '…', '確認中', '', false);
   call('check', { qr: text }).then(function (r) {
@@ -266,7 +305,7 @@ var retry_ = false;
 function undo() {
   if (!S.lastRecord || !confirm('この受付を取り消しますか？')) return;
   call('undo', { recordId: S.lastRecord }).then(function (r) {
-    if (r.ok) { $('count').textContent = r.today; S.lastRecord = null; S.lastQr = ''; hideResult(); }
+    if (r.ok) { $('count').textContent = r.today; S.lastRecord = null; S.undoneQr = S.lastQr; S.undoneUntil = Date.now() + 60000; hideResult(); }
     else alert('取り消せませんでした');
   });
 }
@@ -285,6 +324,9 @@ $('rNext').onclick = function () {
   if (retry_ && S.photoMode) $('photo').click(); // 写真モードの撮り直しはそのままカメラを開く
 };
 $('rUndo').onclick = undo;
+$('video').parentNode.onclick = function () { S.camBlocked = false; startCamera(); }; // カメラの枠を押すと立ち上げ直す
+$('camRetry').onclick = function () { S.camBlocked = false; startCamera(); };
+if (window.top !== window.self) $('camRetry').style.display = 'none'; // Apps Script の枠の中ではカメラが使えないので出さない
 
 $('staff').value = store.get('jopt_staff') || '';
 var saved = store.get('jopt_pin');
